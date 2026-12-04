@@ -6,12 +6,14 @@ os.environ.setdefault("DATABASE_URL", "sqlite:///./test_finance.db")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")  # -> MockRedis fallback
 os.environ.setdefault("OPENAI_API_KEY", "")
 os.environ.setdefault("AWS_S3_BUCKET", "")
+os.environ.setdefault("WEBHOOK_SECRET", "test-webhook-secret")
 
 import json
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core.celery_app import celery_app
 from app.core.rate_limit import limiter
 from app.main import app
 from app.models.database import Base, SessionLocal, engine
@@ -49,3 +51,19 @@ def client():
     # our own `Exception` handler produces, instead of the client re-raising
     # the original error for interactive debugging.
     return TestClient(app, raise_server_exceptions=False)
+
+
+@pytest.fixture
+def eager_celery():
+    """Runs Celery tasks synchronously, in-process, with no broker at all —
+    the standard way to exercise real task bodies (retry/backoff/DLQ logic
+    included) in tests without a running RabbitMQ. Tests that only care that
+    a task was *enqueued* (not what it does) should keep monkeypatching
+    `.delay` directly instead, as the existing API tests do."""
+    original_eager = celery_app.conf.task_always_eager
+    original_propagates = celery_app.conf.task_eager_propagates
+    celery_app.conf.task_always_eager = True
+    celery_app.conf.task_eager_propagates = False
+    yield
+    celery_app.conf.task_always_eager = original_eager
+    celery_app.conf.task_eager_propagates = original_propagates

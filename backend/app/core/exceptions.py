@@ -47,6 +47,53 @@ class CloseAlreadyInProgressError(AppError):
         super().__init__(f"A close is already running for company '{company_id}'.")
 
 
+class IdempotencyKeyConflictError(AppError):
+    status_code = status.HTTP_409_CONFLICT
+    error_code = "IDEMPOTENCY_KEY_CONFLICT"
+
+
+class IdempotencyRequestInProgressError(AppError):
+    status_code = status.HTTP_409_CONFLICT
+    error_code = "IDEMPOTENCY_REQUEST_IN_PROGRESS"
+
+    def __init__(self, key: str):
+        super().__init__(f"A request with Idempotency-Key '{key}' is already being processed.")
+
+
+class WebhookSignatureInvalidError(AppError):
+    status_code = status.HTTP_401_UNAUTHORIZED
+    error_code = "WEBHOOK_SIGNATURE_INVALID"
+
+    def __init__(self):
+        super().__init__("Webhook signature verification failed.")
+
+
+class WebhookPayloadInvalidError(AppError):
+    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+    error_code = "WEBHOOK_PAYLOAD_INVALID"
+
+
+class DeadLetterTaskNotFoundError(AppError):
+    status_code = status.HTTP_404_NOT_FOUND
+    error_code = "DEAD_LETTER_TASK_NOT_FOUND"
+
+    def __init__(self, task_id: int):
+        super().__init__(f"Dead-letter task '{task_id}' was not found.")
+
+
+class WorkflowRunNotFoundError(AppError):
+    status_code = status.HTTP_404_NOT_FOUND
+    error_code = "WORKFLOW_RUN_NOT_FOUND"
+
+    def __init__(self, run_id: int):
+        super().__init__(f"Workflow run '{run_id}' was not found.")
+
+
+class UnknownCurrencyError(AppError):
+    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+    error_code = "UNKNOWN_CURRENCY"
+
+
 def _error_response(status_code: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,

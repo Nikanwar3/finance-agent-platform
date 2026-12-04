@@ -31,6 +31,32 @@ class Settings(BaseSettings):
     ANTHROPIC_API_KEY: str = os.getenv("ANTHROPIC_API_KEY", "")
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
 
+    # Foreign-exchange reference rates (used by the close workflow's FX Rate
+    # Agent for intercompany revaluation). A free, keyless REST API — no
+    # account/API key needed, so it's genuinely callable out of the box. See
+    # app/core/market_data_client.py for the documented fallback used when
+    # it's unreachable (offline dev, CI sandboxes with no outbound network).
+    FX_API_BASE_URL: str = os.getenv("FX_API_BASE_URL", "https://open.er-api.com/v6/latest")
+    FX_API_TIMEOUT_SECONDS: float = float(os.getenv("FX_API_TIMEOUT_SECONDS", "5"))
+
+    # Webhook signature verification (HMAC-SHA256 over the raw request body).
+    # Left blank, inbound webhooks are accepted unsigned — fine for local
+    # dev, never for production (see app/api/webhooks.py).
+    WEBHOOK_SECRET: str = os.getenv("WEBHOOK_SECRET", "")
+
+    # Bounded retry budget shared by every Celery task before it's moved to
+    # the dead-letter table (app.workers.tasks._send_to_dead_letter).
+    TASK_MAX_RETRIES: int = int(os.getenv("TASK_MAX_RETRIES", "3"))
+    TASK_RETRY_BACKOFF_CAP_SECONDS: int = int(os.getenv("TASK_RETRY_BACKOFF_CAP_SECONDS", "60"))
+
+    # Estimated wall-clock minutes a single company's month-end close takes
+    # when done by hand (pulling trial balances, tying out accruals,
+    # eliminating intercompany balances, etc. manually) — the baseline the
+    # "processing time" report compares automated workflow runs against.
+    # Configurable since this varies a lot by org; the default is a
+    # conservative industry rule-of-thumb for a small/mid-size entity.
+    MANUAL_CLOSE_BASELINE_MINUTES: float = float(os.getenv("MANUAL_CLOSE_BASELINE_MINUTES", "240"))
+
     class Config:
         env_file = ".env"
 
