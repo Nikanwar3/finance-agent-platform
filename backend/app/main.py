@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from slowapi.middleware import SlowAPIMiddleware
 
 from .api.routes import router as api_router, manager
+from .api.webhooks import router as webhooks_router
 from .core.config import settings
 from .core.exceptions import register_exception_handlers
 from .core.logging_config import setup_logging
@@ -77,6 +78,7 @@ app.add_middleware(
 )
 
 app.include_router(api_router, prefix="/api")
+app.include_router(webhooks_router, prefix="/api")
 
 
 @app.get("/")
