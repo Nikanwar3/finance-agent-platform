@@ -1,8 +1,10 @@
 from .base import create_base_agent, get_shared_memory, set_shared_memory
 from sqlalchemy.orm import Session
+from ..core.audit import record_audit
 from ..core.aws_client import upload_close_report
+from ..core.market_data_client import ExchangeRateError, get_exchange_rate
 from ..models.database import SessionLocal
-from ..models.domain import ActionLog, Issue, Metric, Company
+from ..models.domain import ActionLog, Issue, Metric, Company, WorkflowRun
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -15,6 +17,17 @@ def log_agent_action(db: Session, agent_name: str, company_id: str, action: str,
     log = ActionLog(agent_name=agent_name, company_id=company_id, action=action, details=details)
     db.add(log)
     db.commit()
+    # Every agent action is also an audit event — one queryable trail for
+    # "who/what/when" across both agent steps and financial mutations.
+    record_audit(
+        db,
+        actor=agent_name,
+        action=f"agent.{action.lower().replace(' ', '_')}",
+        entity_type="company",
+        entity_id=company_id,
+        company_id=company_id,
+        details={"action": action, "details": details},
+    )
 
 class TrialBalanceValidator:
     def __init__(self):
@@ -88,10 +101,40 @@ class IntercompanyEliminationAgent:
         
     def run(self, company_id: str, db: Session):
         log_agent_action(db, "Intercompany Elimination", company_id, "Cross-check", "Validating intercompany entries")
-        
+
         log_agent_action(db, "Intercompany Elimination", company_id, "Completed", "Intercompany entries net to zero.")
         db.commit()
         return {"status": "completed"}
+
+class FXRateAgent:
+    """Fetches current USD/EUR reference rates (see
+    ``core.market_data_client``) used to revalue cross-currency intercompany
+    balances before they're netted to zero. A real external-API dependency —
+    if the live rate provider is unreachable this raises ``ExchangeRateError``
+    only when no fallback rate exists either; a transient outage degrades to
+    a fallback quote (see market_data_client) rather than failing the step,
+    but a genuine failure here is exactly the kind of external-call failure
+    the close workflow needs to be able to recover from (see
+    ``OrchestratorAgent.run_company_close``'s resume-from-failed-step logic)."""
+
+    def __init__(self):
+        self.agent = create_base_agent(
+            name="FX Rate Agent",
+            instructions="Fetch and report current FX reference rates for intercompany revaluation."
+        )
+
+    def run(self, company_id: str, db: Session):
+        log_agent_action(db, "FX Rate Agent", company_id, "Started", "Fetching USD/EUR reference rate")
+
+        rate = get_exchange_rate("USD", "EUR")
+        set_shared_memory("fx_rate", company_id, rate)
+
+        log_agent_action(
+            db, "FX Rate Agent", company_id, "Completed",
+            f"USD/EUR={rate['rate']} (source={rate['source']})"
+        )
+        db.commit()
+        return {"status": "completed", "rate": rate}
 
 # ... other agents follow similarly ...
 
@@ -159,16 +202,20 @@ class OrchestratorAgent:
         self.variance_agent = VarianceAnalysisAgent()
         self.accrual_agent = AccrualVerificationAgent()
         self.ic_agent = IntercompanyEliminationAgent()
+        self.fx_agent = FXRateAgent()
 
-        # Dependency graph for one company's close: trial-balance validation and
-        # variance analysis are independent and run in parallel; accrual
-        # verification requires a settled trial balance; intercompany
-        # elimination requires both accruals and variance analysis to be done.
+        # Dependency graph for one company's close: trial-balance validation,
+        # variance analysis, and the FX-rate fetch are independent and run in
+        # parallel; accrual verification requires a settled trial balance;
+        # intercompany elimination requires accruals, variance analysis, and
+        # a current FX rate (cross-currency balances must be revalued before
+        # they can be netted to zero).
         self.graph = DependencyGraph([
             AgentNode("trial_balance", self.tb_validator),
             AgentNode("variance", self.variance_agent),
+            AgentNode("fx_rate", self.fx_agent),
             AgentNode("accrual", self.accrual_agent, depends_on=("trial_balance",)),
-            AgentNode("intercompany", self.ic_agent, depends_on=("accrual", "variance")),
+            AgentNode("intercompany", self.ic_agent, depends_on=("accrual", "variance", "fx_rate")),
         ])
 
     def _run_level(self, level_agent_ids, company_id: str):
@@ -190,7 +237,17 @@ class OrchestratorAgent:
                 results[agent_id] = future.result()
         return results
 
-    def run_company_close(self, company_id: str, db: Session):
+    def run_company_close(self, company_id: str, db: Session, workflow_run: WorkflowRun = None):
+        """Run (or resume) one company's month-end close.
+
+        When ``workflow_run`` is given and its ``current_step`` is already
+        set (a prior attempt got partway through before failing), execution
+        skips every DAG level up to and including that one and resumes at
+        the next level instead of restarting the whole close from scratch —
+        this is the integration-failure-recovery path: an external-API call
+        (e.g. the FX Rate Agent's rate-provider request) or any other step
+        can fail, the task retries, and only the failed step onward re-runs.
+        """
         company = db.query(Company).filter(Company.id == company_id).first()
         if not company:
             return False
@@ -198,16 +255,45 @@ class OrchestratorAgent:
         company.status = "in_progress"
         db.commit()
 
-        log_agent_action(db, "Orchestrator", company_id, "Started Close Workflow", "Initiated month-end close")
-
         levels = self.graph.execution_levels()
+        resume_from_level = 0
+
+        if workflow_run is not None:
+            workflow_run.status = "running"
+            if workflow_run.current_step is not None:
+                resume_from_level = int(workflow_run.current_step) + 1
+                log_agent_action(
+                    db, "Orchestrator", company_id, "Resumed Close Workflow",
+                    f"Resuming at DAG level {resume_from_level}/{len(levels)} after a previous failure",
+                )
+            db.commit()
+
+        if resume_from_level == 0:
+            log_agent_action(db, "Orchestrator", company_id, "Started Close Workflow", "Initiated month-end close")
+            record_audit(
+                db, actor="Orchestrator", action="close.started",
+                entity_type="company", entity_id=company_id, company_id=company_id,
+            )
+
         for level_index, level_agent_ids in enumerate(levels):
+            if level_index < resume_from_level:
+                continue
+
             self._run_level(level_agent_ids, company_id)
             company.progress = round((level_index + 1) / len(levels) * 100)
+            if workflow_run is not None:
+                # Persist the checkpoint *after* this level succeeds — a
+                # subsequent retry resumes after this point, never re-doing
+                # work that already completed.
+                workflow_run.current_step = str(level_index)
             db.commit()
 
         company.status = "completed"
         log_agent_action(db, "Orchestrator", company_id, "Completed Close Workflow", "Month-end close completed")
+        record_audit(
+            db, actor="Orchestrator", action="close.completed",
+            entity_type="company", entity_id=company_id, company_id=company_id,
+        )
         db.commit()
 
         self._archive_close_report(company_id, db)
