@@ -1,7 +1,8 @@
 "use client";
 import React, { useEffect, useState, useRef } from "react";
 import axios from "axios";
-import { PlayCircle, CheckCircle, Clock } from "lucide-react";
+import Link from "next/link";
+import { PlayCircle, CheckCircle, Clock, BarChart3 } from "lucide-react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from "recharts";
 
 type Company = {
@@ -44,6 +45,9 @@ export default function Dashboard() {
   };
 
   useEffect(() => {
+    // Initial load intentionally fetches (and sets state) synchronously on
+    // mount — the standard pattern for "load this page's data" effects.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     fetchData();
 
     // Auto-refresh interval (polling fallback while actual WebSocket updates happen)
@@ -51,7 +55,7 @@ export default function Dashboard() {
 
     const connectWs = () => {
       const socket = new WebSocket("ws://localhost:8000/api/ws");
-      socket.onmessage = (event) => {
+      socket.onmessage = () => {
         fetchData(); // Simplistic refresh on update
       };
 
@@ -102,12 +106,20 @@ export default function Dashboard() {
           </h1>
           <h2 className="text-gray-400 text-sm font-medium tracking-wide uppercase">Month-End Close Orchestration</h2>
         </div>
-        <button
-          onClick={handleStartAll}
-          className="mt-4 md:mt-0 bg-indigo-600 hover:bg-indigo-500 text-white px-6 py-2.5 rounded-lg transition-all shadow-[0_0_20px_rgba(79,70,229,0.4)] hover:shadow-[0_0_25px_rgba(79,70,229,0.6)] font-semibold tracking-wide flex items-center gap-2 group border border-indigo-400/30">
-          <PlayCircle className="w-5 h-5 group-hover:scale-110 transition-transform" />
-          Run All Portfolios
-        </button>
+        <div className="mt-4 md:mt-0 flex items-center gap-3">
+          <Link
+            href="/analytics"
+            className="bg-gray-800/80 hover:bg-gray-700/80 text-gray-200 px-5 py-2.5 rounded-lg transition-all font-semibold tracking-wide flex items-center gap-2 border border-gray-700/50">
+            <BarChart3 className="w-5 h-5" />
+            Analytics
+          </Link>
+          <button
+            onClick={handleStartAll}
+            className="bg-indigo-600 hover:bg-indigo-500 text-white px-6 py-2.5 rounded-lg transition-all shadow-[0_0_20px_rgba(79,70,229,0.4)] hover:shadow-[0_0_25px_rgba(79,70,229,0.6)] font-semibold tracking-wide flex items-center gap-2 group border border-indigo-400/30">
+            <PlayCircle className="w-5 h-5 group-hover:scale-110 transition-transform" />
+            Run All Portfolios
+          </button>
+        </div>
       </header>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 lg:gap-8">
