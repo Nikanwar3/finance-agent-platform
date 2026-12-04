@@ -22,15 +22,19 @@ def test_close_enqueues_celery_task_without_blocking(client, monkeypatch):
     calls = []
     monkeypatch.setattr(
         "app.api.routes.run_company_close_task.delay",
-        lambda company_id: calls.append(company_id),
+        lambda company_id, workflow_run_id=None: calls.append((company_id, workflow_run_id)),
     )
 
     company_id = _first_company_id()
     response = client.post(f"/api/close/{company_id}")
 
     assert response.status_code == 200
-    assert response.json()["message"] == "Close process queued"
-    assert calls == [company_id]
+    body = response.json()
+    assert body["message"] == "Close process queued"
+    assert body["workflow_run_id"] is not None
+    assert len(calls) == 1
+    assert calls[0][0] == company_id
+    assert calls[0][1] == body["workflow_run_id"]
 
 
 def test_close_already_in_progress_returns_409(client, monkeypatch):
