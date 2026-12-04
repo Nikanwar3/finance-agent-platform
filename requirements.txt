@@ -2,7 +2,7 @@ pandas
 numpy
 faker
 openpyxl
-fastapi
+fastapi==0.115.6
 uvicorn
 agno
 openai
