@@ -46,7 +46,7 @@ second frontend dashboard.
 - **Concurrent, dependency-ordered execution**: a small DAG scheduler
   (`DependencyGraph`, Kahn's algorithm) runs independent workflow steps in
   parallel and gates dependent ones until their inputs are settled —
-  covered directly by unit tests (`tests/test_dependency_graph.py`).
+  covered directly by unit tests (`tests/test_dependency_graph.py`)..
 - **Rate limiting**: per-route limits (Redis-backed, in-memory fallback for
   local dev) via `slowapi`, with 429s returned in the same structured error
   shape as every other error.
