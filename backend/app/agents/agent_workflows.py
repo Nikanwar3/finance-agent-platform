@@ -2,6 +2,7 @@ from .base import create_base_agent, get_shared_memory, set_shared_memory
 from sqlalchemy.orm import Session
 from ..core.audit import record_audit
 from ..core.aws_client import upload_close_report
+from ..core.erp_client import get_vendor_master_data
 from ..core.market_data_client import ExchangeRateError, get_exchange_rate
 from ..models.database import SessionLocal
 from ..models.domain import ActionLog, Issue, Metric, Company, WorkflowRun
@@ -136,6 +137,45 @@ class FXRateAgent:
         db.commit()
         return {"status": "completed", "rate": rate}
 
+class VendorMasterDataAgent:
+    """Fetches vendor master data (vendor_id, name, status, payment_terms,
+    gl_account) from the enterprise ERP/Salesforce-style system (see
+    ``core.erp_client``) via an OAuth 2.0 client-credentials flow, consumed
+    by intercompany elimination to cross-check vendor records shared across
+    entities before balances are netted to zero.
+
+    Mirrors ``FXRateAgent``'s external-call pattern: if the ERP integration
+    isn't configured (the default local/CI setup) this step is a no-op,
+    matching ``aws_client.upload_close_report``'s fallback; but if it *is*
+    configured and the call genuinely fails (bad credentials, an
+    unreachable token/data endpoint), ``ERPDataError`` is left to propagate
+    so the existing retry/dead-letter machinery in ``app/workers/tasks.py``
+    can recover it — it is not swallowed here."""
+
+    def __init__(self):
+        self.agent = create_base_agent(
+            name="Vendor Master Data Agent",
+            instructions="Fetch vendor master data from the enterprise ERP system for intercompany cross-checking."
+        )
+
+    def run(self, company_id: str, db: Session):
+        log_agent_action(db, "Vendor Master Data Agent", company_id, "Started", "Fetching vendor master data from ERP")
+
+        vendors = get_vendor_master_data()
+
+        if vendors is None:
+            log_agent_action(db, "Vendor Master Data Agent", company_id, "Skipped", "ERP integration not configured")
+            db.commit()
+            return {"status": "skipped"}
+
+        set_shared_memory("vendor_master_data", company_id, {"vendors": vendors, "source": "erp"})
+        log_agent_action(
+            db, "Vendor Master Data Agent", company_id, "Completed",
+            f"Fetched {len(vendors)} vendor records from ERP"
+        )
+        db.commit()
+        return {"status": "completed", "vendor_count": len(vendors)}
+
 # ... other agents follow similarly ...
 
 class AgentNode:
@@ -203,19 +243,23 @@ class OrchestratorAgent:
         self.accrual_agent = AccrualVerificationAgent()
         self.ic_agent = IntercompanyEliminationAgent()
         self.fx_agent = FXRateAgent()
+        self.vendor_agent = VendorMasterDataAgent()
 
         # Dependency graph for one company's close: trial-balance validation,
-        # variance analysis, and the FX-rate fetch are independent and run in
-        # parallel; accrual verification requires a settled trial balance;
-        # intercompany elimination requires accruals, variance analysis, and
-        # a current FX rate (cross-currency balances must be revalued before
-        # they can be netted to zero).
+        # variance analysis, the FX-rate fetch, and the ERP vendor-master-data
+        # fetch are independent and run in parallel; accrual verification
+        # requires a settled trial balance; intercompany elimination requires
+        # accruals, variance analysis, a current FX rate (cross-currency
+        # balances must be revalued before they can be netted to zero), and
+        # vendor master data (to cross-check vendor records shared across
+        # entities before netting).
         self.graph = DependencyGraph([
             AgentNode("trial_balance", self.tb_validator),
             AgentNode("variance", self.variance_agent),
             AgentNode("fx_rate", self.fx_agent),
+            AgentNode("vendor_master", self.vendor_agent),
             AgentNode("accrual", self.accrual_agent, depends_on=("trial_balance",)),
-            AgentNode("intercompany", self.ic_agent, depends_on=("accrual", "variance", "fx_rate")),
+            AgentNode("intercompany", self.ic_agent, depends_on=("accrual", "variance", "fx_rate", "vendor_master")),
         ])
 
     def _run_level(self, level_agent_ids, company_id: str):

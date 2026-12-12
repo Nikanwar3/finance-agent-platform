@@ -18,3 +18,5 @@ requests
 slowapi
 boto3
 httpx
+authlib
+responses

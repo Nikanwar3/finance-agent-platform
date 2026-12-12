@@ -39,6 +39,17 @@ class Settings(BaseSettings):
     FX_API_BASE_URL: str = os.getenv("FX_API_BASE_URL", "https://open.er-api.com/v6/latest")
     FX_API_TIMEOUT_SECONDS: float = float(os.getenv("FX_API_TIMEOUT_SECONDS", "5"))
 
+    # Enterprise system (ERP/Salesforce-style) OAuth 2.0 client-credentials
+    # integration — vendor master data, consumed by the close workflow's
+    # Vendor Master Data Agent for intercompany cross-checking. Left blank,
+    # the connector degrades to a no-op (app/core/erp_client.py), mirroring
+    # the AWS_S3_BUCKET fallback pattern above.
+    ERP_CLIENT_ID: str = os.getenv("ERP_CLIENT_ID", "")
+    ERP_CLIENT_SECRET: str = os.getenv("ERP_CLIENT_SECRET", "")
+    ERP_TOKEN_URL: str = os.getenv("ERP_TOKEN_URL", "")
+    ERP_API_BASE_URL: str = os.getenv("ERP_API_BASE_URL", "")
+    ERP_API_TIMEOUT_SECONDS: float = float(os.getenv("ERP_API_TIMEOUT_SECONDS", "5"))
+
     # Webhook signature verification (HMAC-SHA256 over the raw request body).
     # Left blank, inbound webhooks are accepted unsigned — fine for local
     # dev, never for production (see app/api/webhooks.py).

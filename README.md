@@ -8,7 +8,8 @@
 ![Celery](https://img.shields.io/badge/Celery-Background%20Workers-37814A?style=for-the-badge&logo=celery)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker)
 ![AWS](https://img.shields.io/badge/AWS-ECS%20%7C%20S3-FF9900?style=for-the-badge&logo=amazon-aws)
-![pytest](https://img.shields.io/badge/pytest-75%20tests-0A9EDC?style=for-the-badge&logo=pytest)
+![pytest](https://img.shields.io/badge/pytest-84%20tests-0A9EDC?style=for-the-badge&logo=pytest)
+![Airflow](https://img.shields.io/badge/Airflow-Optional%20DAG-017CEE?style=for-the-badge&logo=apacheairflow)
 ![Next.js](https://img.shields.io/badge/Next.js-15-black?style=for-the-badge&logo=next.js)
 
 A backend platform for automating month-end financial close across a
@@ -77,6 +78,23 @@ second frontend dashboard.
   A bounded timeout and a documented static fallback table mean a provider
   outage degrades the quote rather than failing the step; genuinely callable
   out of the box, no API key required.
+- **Enterprise data source integration (OAuth 2.0)**: a vendor-master-data
+  connector (`app/core/erp_client.py`) authenticates to an enterprise
+  ERP/Salesforce-style REST API with an OAuth 2.0 client-credentials flow
+  (token acquisition + expiry-driven refresh via `authlib`), feeding vendor
+  records into the close workflow's new `VendorMasterDataAgent` for
+  intercompany cross-checking. Unconfigured, it's a no-op (same fallback
+  pattern as S3/FX above); configured and genuinely failing, the error
+  propagates into the *existing* Celery retry/dead-letter handling rather
+  than inventing new error handling — see `tests/test_erp_client.py`
+  (token acquisition, refresh/expiry, a successful fetch, and the
+  failure/retry path, all against a mocked OAuth2 token + data endpoint).
+- **Apache Airflow (additional orchestration entrypoint)**: `airflow/dags/finance_workflow_dag.py`
+  runs the same month-end close business logic as the Celery-based
+  scheduler above — each Airflow task calls the same agent classes directly
+  — for teams that standardize on Airflow for scheduling/observability.
+  This sits *alongside* the Celery/RabbitMQ path, which remains how the API
+  triggers and tracks closes in production; see `airflow/README.md`.
 - **Webhook ingestion**: `POST /api/webhooks/financial-events` accepts
   inbound "payment settled" / "transaction reconciled" events, verifies an
   HMAC-SHA256 signature over the raw body, and dispatches them onto the
@@ -140,6 +158,9 @@ FastAPI (backend)                              │
    │                   rate-limit counters, close-event pub/sub
    ├─ open.er-api.com — external FX reference-rate API (keyless), with a
    │                     static fallback table if unreachable
+   ├─ Enterprise ERP system — OAuth 2.0 client-credentials vendor-master
+   │                           data connector (app/core/erp_client.py),
+   │                           no-op if unconfigured
    ├─ POST /close/{id}  → idempotent, creates a WorkflowRun, enqueues onto
    │                      RabbitMQ, returns immediately
    ├─ GET  /workflow-runs, /audit-logs, /dead-letter, /fx-rates/{b}/{q},
@@ -153,6 +174,10 @@ Celery worker (separate process/container)
    ├─ retries a failure with capped backoff, then dead-letters it
    ├─ publishes progress events to Redis pub/sub  ──► relayed to WebSocket
    └─ archives the completed report to S3
+
+Airflow (optional, separate process — see airflow/README.md)
+   └─ finance_workflow_dag runs the same agent classes as an additional,
+      alternative orchestration entrypoint (not wired into the API above)
 ```
 
 ### Tech Stack
@@ -161,9 +186,11 @@ Celery worker (separate process/container)
   dead-letter exchange), Redis (result backend, agent shared memory, rate
   limiting, pub/sub).
 - **External integrations**: open.er-api.com (FX reference rates, keyless),
-  HMAC-SHA256-verified inbound webhooks.
+  an enterprise ERP/Salesforce-style vendor-master-data API (OAuth 2.0
+  client-credentials via `authlib`), HMAC-SHA256-verified inbound webhooks.
 - **Infra**: Docker & Docker Compose (local), AWS ECS Fargate + ECR + S3 +
-  Secrets Manager (production — see `deploy/aws/README.md`).
+  Secrets Manager (production — see `deploy/aws/README.md`); Apache Airflow
+  as an optional, separate orchestration entrypoint (see `airflow/README.md`).
 - **CI/CD**: GitHub Actions (`.github/workflows/`).
 - **Testing**: pytest, FastAPI `TestClient`, Celery's eager-execution mode
   (exercises real task/retry/DLQ logic with no broker needed).
@@ -214,7 +241,7 @@ RabbitMQ broker — both the standard, no-external-service way to test these.
 
 ### Verified
 
-75 tests passing (up from 29). New coverage: the FX-rate client's live/
+84 tests passing (up from 29). New coverage: the FX-rate client's live/
 fallback/error paths; webhook signature verification and idempotent
 dispatch; the idempotency dedup module and its use on `POST /close`; the
 retry/backoff/dead-letter decision logic and a real task run through to
@@ -222,8 +249,17 @@ dead-lettering (Celery eager mode, no broker); workflow-run status
 persistence and two integration-failure-recovery scenarios (an external
 FX-API failure, and a later-DAG-level failure) proving a retry resumes from
 the checkpointed step instead of restarting; the audit log and its query
-endpoint; the processing-time and workflow-stats analytics endpoints; and
-an end-to-end webhook → idempotency → agent workflow → audit-log test.
+endpoint; the processing-time and workflow-stats analytics endpoints; an
+end-to-end webhook → idempotency → agent workflow → audit-log test; and the
+ERP OAuth 2.0 connector's token acquisition, cache, expiry-driven refresh,
+a 401-triggered re-auth, successful/malformed/failed data fetches against a
+mocked OAuth2 token + data endpoint (`responses`), and a failure-recovery
+test proving an ERP outage is handled by the *existing* Celery retry path,
+not new error handling.
+
+The Airflow DAG (`airflow/dags/finance_workflow_dag.py`) is syntax-checked
+(`python -m py_compile`) but not run live in this suite — see
+`airflow/README.md` for why and how to run it locally.
 
 **Not measured** — the actual close-workflow execution (`OrchestratorAgent`,
 instantiated with a real `OpenAIChat` client at module import) needs a live
@@ -246,18 +282,23 @@ finance-agent-platform/
 │   │   ├── api/             # FastAPI REST routes, webhook endpoint, WebSocket
 │   │   ├── core/            # Config, logging, rate limiting, error handling,
 │   │   │                     Celery app config, AWS/S3 client, FX-rate client,
-│   │   │                     audit log, idempotency dedup
+│   │   │                     ERP/OAuth2 client, audit log, idempotency dedup
 │   │   ├── services/        # Redis pub/sub → WebSocket relay
 │   │   ├── workers/         # Celery tasks (close workflow + webhook processing)
 │   │   ├── models/          # SQLAlchemy models
 │   │   └── schemas/         # Pydantic response schemas
 │   ├── tests/                # pytest suite (API, errors, rate limits, DAG, AWS,
-│   │                           logging, FX client, webhooks, idempotency, DLQ,
-│   │                           workflow status, audit log, processing-time, e2e)
+│   │                           logging, FX client, ERP/OAuth2 client, webhooks,
+│   │                           idempotency, DLQ, workflow status, audit log,
+│   │                           processing-time, e2e)
 │   ├── data/                  # Generated sample financial datasets
 │   ├── generate_data.py
 │   ├── requirements.txt      # (repo root)
 │   └── Dockerfile             # Shared image for `backend` and `worker`
+├── airflow/                    # Optional Apache Airflow orchestration entrypoint
+│   ├── dags/finance_workflow_dag.py
+│   └── README.md
+├── requirements-airflow.txt    # Airflow's own deps (kept out of requirements.txt)
 ├── deploy/aws/                # ECS task definition + deployment architecture doc
 ├── .github/workflows/         # CI (test/lint/build) + CD (deploy to AWS)
 ├── frontend/                   # Next.js dashboard (portfolio overview + /analytics)
